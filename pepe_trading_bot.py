@@ -36,7 +36,7 @@ MIN_EXCHANGE_NOTIONAL = 5.2
 MIN_24H_TURNOVER_USD = 30000.0
 USDC_MAX_SPREAD_PCT = 0.0050
 INSUFFICIENT_BALANCE_COOLDOWN_SEC = 60
-BALANCE_LOG_INTERVAL_SEC = 300
+STATUS_LOG_INTERVAL_SEC = 300
 
 # Zaostrzone parametry wejść na dole i wyjść na górce (100% pozycji w grze)
 SURGE_LOOKBACK_CANDLES = 24       # 24 świece 15M = 6h podglądu poprzedniego rajdu
@@ -70,7 +70,7 @@ lock_state = threading.RLock()
 instrument_filters = {}
 last_exit_timestamp = 0.0
 insufficient_balance_until = 0.0
-last_balance_log_ts = 0.0
+last_status_log_ts = 0.0
 
 session = HTTP(
     testnet=TESTNET,
@@ -227,17 +227,31 @@ def get_wallet_snapshot():
     return {"total_equity": 0.0, "free_usdc": 0.0, "usable_usdc": 0.0, "free_pepe": 0.0}
 
 
-def log_balance_if_due(force=False):
-    global last_balance_log_ts
+def log_5m_status(force=False):
+    global last_status_log_ts
     now = time.time()
-    if not force and (now - last_balance_log_ts) < BALANCE_LOG_INTERVAL_SEC:
+    if not force and (now - last_status_log_ts) < STATUS_LOG_INTERVAL_SEC:
         return
+    last_status_log_ts = now
+
+    ticker = get_pepe_ticker()
+    curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
     snap = get_wallet_snapshot()
-    last_balance_log_ts = now
+
+    with lock_pos:
+        pos = active_positions.get(TARGET_SYMBOL)
+
+    if pos and curr_p > 0:
+        bp = safe_float(pos.get("buy_price"), curr_p)
+        gain_pct = ((curr_p - bp) / bp * 100.0) if bp > 0 else 0.0
+        pos_info = f"POZYCJA ({gain_pct:+.2f}%)"
+    else:
+        pos_info = "SZUKA_DOŁKA"
+
     logging.info(
-        f"💰 [SALDO] Wolne {QUOTE_COIN}: {snap['free_usdc']:.2f} "
-        f"(do wejścia ~{snap['usable_usdc']:.2f}) | {TARGET_BASE_COIN}: {snap['free_pepe']:.0f} | "
-        f"Equity: {snap['total_equity']:.2f} USD"
+        f"⏱️ [5M] {TARGET_SYMBOL}: {curr_p:.8f} | {pos_info} | "
+        f"Wolne {QUOTE_COIN}: {snap['free_usdc']:.2f} (do wejścia ~{snap['usable_usdc']:.2f}) | "
+        f"{TARGET_BASE_COIN}: {snap['free_pepe']:.0f} | Equity: {snap['total_equity']:.2f} USD"
     )
 
 
@@ -306,7 +320,6 @@ def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
         res = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=sell_qty)
         if res.get("retCode") == 0:
             logging.info(f"✅ [SPRZEDAŻ] {sell_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
-            log_balance_if_due(force=True)
             return True
 
     fallback_qty = format_qty_with_step(target_qty * 0.995, step, minq)
@@ -314,7 +327,6 @@ def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
         res2 = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=fallback_qty)
         if res2.get("retCode") == 0:
             logging.info(f"✅ [SPRZEDAŻ FALLBACK] {fallback_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
-            log_balance_if_due(force=True)
             return True
 
     logging.error(f"❌ [BŁĄD SPRZEDAŻY] Nie udało się sprzedać {TARGET_SYMBOL}")
@@ -506,12 +518,10 @@ def try_enter_bottom():
                 }
                 save_json_file(POSITIONS_FILE, lock_pos, active_positions)
             logging.info(f"🎯 [KUPNO 100%: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
-            log_balance_if_due(force=True)
 
 
 def monitoring_worker():
     global active_positions, portfolio_state
-    logging.info("🚀 [MONITORING] Aktywny: linie EMA (9/21/26/50/89/200), przecięcia, BE (+1.0%) i trailing.")
     last_df_ts = 0.0
     cached_top_resistance = False
     cached_bear_cross_exit = False
@@ -628,15 +638,11 @@ def monitoring_worker():
 
 
 def bot_loop():
-    init_ticker = get_pepe_ticker()
-    init_p = safe_float(init_ticker.get("lastPrice"), 0.0) if init_ticker else 0.0
-    logging.info(f"Start pętli na {TARGET_SYMBOL} | Cena startowa: {init_p:.8f}")
-    log_balance_if_due(force=True)
-
+    log_5m_status(force=True)
     threading.Thread(target=monitoring_worker, daemon=True).start()
     while True:
         try:
-            log_balance_if_due(force=False)
+            log_5m_status(force=False)
             try_enter_bottom()
         except Exception as e:
             logging.error(f"Błąd głównej pętli: {e}")
@@ -686,7 +692,6 @@ class HealthHandler(BaseHTTPRequestHandler):
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthHandler)
-    logging.info(f"🌐 Serwer portu HTTP nasłuchuje na 0.0.0.0:{port}")
     server.serve_forever()
 
 
