@@ -45,6 +45,7 @@ BASE_REBOUND_MIN = 0.0070         # Standardowe odbicie min. +0.70% od dołka
 
 BE_TRIGGER_GAIN_PCT = 0.010       # Od +1.0% SL idzie na Break-Even (+0.35%)
 TOP_RESISTANCE_GAIN_PCT = 0.015   # Wyjście na górce/oporze EMA/BB od +1.5% zysku
+BEARISH_CROSS_MIN_GAIN = 0.008    # Wyjście na przecięciu EMA w dół od +0.8% zysku
 HARD_STOP_PCT = 0.011             # Twardy stop -1.1% od wejścia
 EQUITY_DROP_LIMIT_USD = 10.0      # Awaryjny zrzut przy spadku salda o 10 USD od szczytu
 MAX_DAILY_LOSS_USD = 20.0         # Dzienny limit straty -20 USD
@@ -234,7 +235,7 @@ def calculate_rsi(series, period=14):
     return 100.0 - (100.0 / (1.0 + rs))
 
 
-def get_market_data(symbol, interval=INTERVAL, limit=150):
+def get_market_data(symbol, interval=INTERVAL, limit=220):
     try:
         res = session.get_kline(category=CATEGORY, symbol=symbol, interval=interval, limit=limit)
         candles = res.get("result", {}).get("list", [])
@@ -245,10 +246,14 @@ def get_market_data(symbol, interval=INTERVAL, limit=150):
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = df[col].astype(float)
 
+        # Linie jak na wykresie Bybit / TradingView
         df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
         df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
+        df["ema26"] = df["close"].ewm(span=26, adjust=False).mean()
         df["ema50"] = df["close"].ewm(span=50, adjust=False).mean()
         df["ema89"] = df["close"].ewm(span=89, adjust=False).mean()
+        df["ema200"] = df["close"].ewm(span=200, adjust=False).mean()
+
         df["rsi"] = calculate_rsi(df["close"], period=14)
         df["bb_mid"] = df["close"].rolling(20).mean()
         df["bb_std"] = df["close"].rolling(20).std()
@@ -326,6 +331,38 @@ def had_recent_big_surge(df):
     return surge_pct >= SURGE_THRESHOLD_PCT, surge_pct
 
 
+def has_bullish_ema_cross(df):
+    c_now = df.iloc[-1]
+    c_prev = df.iloc[-2]
+    c_prev2 = df.iloc[-3]
+
+    cross_9_21 = (
+        (c_prev["ema9"] <= c_prev["ema21"] and c_now["ema9"] > c_now["ema21"])
+        or (c_prev2["ema9"] <= c_prev2["ema21"] and c_prev["ema9"] > c_prev["ema21"])
+    )
+    cross_9_26 = (
+        (c_prev["ema9"] <= c_prev["ema26"] and c_now["ema9"] > c_now["ema26"])
+        or (c_prev2["ema9"] <= c_prev2["ema26"] and c_prev["ema9"] > c_prev["ema26"])
+    )
+    return cross_9_21 or cross_9_26
+
+
+def has_bearish_ema_cross(df):
+    c_now = df.iloc[-1]
+    c_prev = df.iloc[-2]
+    cross_down_21 = (c_prev["ema9"] >= c_prev["ema21"]) and (c_now["ema9"] < c_now["ema21"])
+    cross_down_26 = (c_prev["ema9"] >= c_prev["ema26"]) and (c_now["ema9"] < c_now["ema26"])
+    return cross_down_21 or cross_down_26
+
+
+def near_ema_support(recent, c_now):
+    # Sprawdzenie czy dołek fali testował EMA 89 lub EMA 200 (lub dolny BB / RSI)
+    near_ema89 = ((recent["low"] <= recent["ema89"] * 1.004) & (recent["low"] >= recent["ema89"] * 0.992)).any()
+    near_ema200 = ((recent["low"] <= recent["ema200"] * 1.004) & (recent["low"] >= recent["ema200"] * 0.992)).any()
+    near_bb_or_rsi = (recent["low"] <= recent["bb_lower"] * 1.002).any() or (recent["rsi"].min() <= 38.0)
+    return near_bb_or_rsi or near_ema89 or near_ema200
+
+
 def try_enter_bottom():
     global active_positions
     with lock_pos:
@@ -352,8 +389,8 @@ def try_enter_bottom():
     if bid <= 0 or ask <= 0 or ((ask - bid) / bid) > USDC_MAX_SPREAD_PCT:
         return
 
-    df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=150)
-    if df is None or len(df) < 95:
+    df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=220)
+    if df is None or len(df) < 205:
         return
 
     c_now = df.iloc[-1]
@@ -369,13 +406,15 @@ def try_enter_bottom():
     big_surge, _ = had_recent_big_surge(df)
     recent = df.iloc[-4:]
     trough = recent["low"].min()
-    touched_bottom = (recent["low"] <= recent["bb_lower"] * 1.002).any() or (recent["rsi"].min() <= 38.0)
+    touched_bottom = near_ema_support(recent, c_now)
     rebound_pct = (price - trough) / trough if trough > 0 else 0.0
 
     min_rebound = POST_SURGE_REBOUND_MIN if big_surge else BASE_REBOUND_MIN
     prev_green = c_prev["close"] > c_prev["open"]
     above_ema9_green = (price > c_now["ema9"]) and (c_now["close"] > c_now["open"])
-    reversal_ok = (min_rebound <= rebound_pct <= 0.0160) and (prev_green or above_ema9_green)
+    bull_cross = has_bullish_ema_cross(df)
+
+    reversal_ok = (min_rebound <= rebound_pct <= 0.0160) and (prev_green or above_ema9_green or bull_cross)
 
     if not (touched_bottom and reversal_ok):
         return
@@ -385,15 +424,15 @@ def try_enter_bottom():
         pullback_from_high = (prior_swing_high - trough) / prior_swing_high if prior_swing_high > 0 else 0.0
         if pullback_from_high < POST_SURGE_DIP_PCT:
             return
-        tag = "STRICT_POST_SURGE_ENTRY"
+        tag = "EMA_CROSS_POST_SURGE" if bull_cross else "STRICT_POST_SURGE_ENTRY"
     elif is_downtrend(df):
         prev_trough = df["low"].iloc[-12:-4].min()
-        higher_low_or_reclaim = (trough >= prev_trough * 1.000) or above_ema9_green
+        higher_low_or_reclaim = (trough >= prev_trough * 1.000) or above_ema9_green or bull_cross
         if not higher_low_or_reclaim:
             return
-        tag = "STRICT_DOWNTREND_EMA_ENTRY"
+        tag = "EMA_CROSS_DOWNTREND" if bull_cross else "STRICT_DOWNTREND_EMA_ENTRY"
     else:
-        tag = "STRICT_EMA_BOTTOM_ENTRY"
+        tag = "EMA_CROSS_BOTTOM" if bull_cross else "STRICT_EMA_BOTTOM_ENTRY"
 
     _, free_usdc = get_balances()
     alloc = round(free_usdc * CAPITAL_ALLOCATION_PCT, 2)
@@ -429,14 +468,15 @@ def try_enter_bottom():
                     "entry_time": time.time(),
                 }
                 save_json_file(POSITIONS_FILE, lock_pos, active_positions)
-            logging.info(f"🎯 [KUPNO 100% ZAOSTRZONE: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
+            logging.info(f"🎯 [KUPNO 100%: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
 
 
 def monitoring_worker():
     global active_positions, portfolio_state
-    logging.info("🚀 [MONITORING] Aktywny: zaostrzone BE (+1.0%), trailing i górki/opory EMA.")
+    logging.info("🚀 [MONITORING] Aktywny: linie EMA (9/21/26/50/89/200), przecięcia, BE (+1.0%) i trailing.")
     last_df_ts = 0.0
     cached_top_resistance = False
+    cached_bear_cross_exit = False
 
     while True:
         try:
@@ -505,23 +545,35 @@ def monitoring_worker():
 
             if (time.time() - last_df_ts) >= 5.0:
                 last_df_ts = time.time()
-                df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=100)
-                if df is not None and len(df) >= 90:
+                df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=220)
+                if df is not None and len(df) >= 205:
                     c = df.iloc[-1]
                     hit_bb_top = curr_p >= c["bb_upper"] * 0.998
-                    hit_ema_top = (curr_p >= c["ema50"] * 0.997) or (curr_p >= c["ema89"] * 0.997)
+                    hit_ema_top = (
+                        (curr_p >= c["ema50"] * 0.997)
+                        or (curr_p >= c["ema89"] * 0.997)
+                        or (curr_p >= c["ema200"] * 0.997)
+                    )
                     rsi_limit = 61.0 if post_surge else 63.0
                     overbought_top = c["rsi"] >= rsi_limit
                     cached_top_resistance = (
                         (gain_pct >= TOP_RESISTANCE_GAIN_PCT)
                         and (hit_bb_top or (hit_ema_top and overbought_top))
                     )
+                    cached_bear_cross_exit = (
+                        (gain_pct >= BEARISH_CROSS_MIN_GAIN)
+                        and has_bearish_ema_cross(df)
+                        and (curr_p < c["ema21"] or curr_p < c["ema26"])
+                    )
                 else:
                     cached_top_resistance = False
+                    cached_bear_cross_exit = False
 
             exit_reason = ""
             if cached_top_resistance:
                 exit_reason = f"TOP_EXIT 100% (Górka/EMA/BB/RSI | Zysk: {gain_pct*100:+.2f}%)"
+            elif cached_bear_cross_exit:
+                exit_reason = f"BEAR_CROSS_EXIT 100% (Przecięcie EMA w dół | Zysk: {gain_pct*100:+.2f}%)"
             elif curr_p <= current_sl:
                 exit_reason = f"SL_OR_TRAIL_EXIT 100% (Wynik: {gain_pct*100:+.2f}%)"
 
@@ -564,7 +616,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC Strict Bottom/Top Runner")
+        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC EMA & Crossovers Runner")
 
     def do_HEAD(self):
         self.send_response(200)
