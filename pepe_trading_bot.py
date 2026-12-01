@@ -36,15 +36,16 @@ MIN_EXCHANGE_NOTIONAL = 5.2
 MIN_24H_TURNOVER_USD = 30000.0
 USDC_MAX_SPREAD_PCT = 0.0050
 
-# Parametry wejść po dużym wzroście i prowadzenia 100% pozycji
+# Zaostrzone parametry wejść na dole i wyjść na górce (100% pozycji w grze)
 SURGE_LOOKBACK_CANDLES = 24       # 24 świece 15M = 6h podglądu poprzedniego rajdu
 SURGE_THRESHOLD_PCT = 0.035       # Wzrost >= +3.5% w 6h traktujemy jako duży rajd
-POST_SURGE_DIP_PCT = 0.032        # Po dużym rajdzie wymagamy głębszego cofnięcia min. 3.2%
-POST_SURGE_REBOUND_MIN = 0.0075   # Odbicie min. +0.75% po dużym rajdzie
+POST_SURGE_DIP_PCT = 0.038        # Po dużym rajdzie wymagamy głębszego cofnięcia min. 3.8%
+POST_SURGE_REBOUND_MIN = 0.0090   # Odbicie min. +0.90% po dużym rajdzie
+BASE_REBOUND_MIN = 0.0070         # Standardowe odbicie min. +0.70% od dołka
 
-BE_TRIGGER_GAIN_PCT = 0.012       # Od +1.2% SL idzie na Break-Even (+0.35%)
-TOP_RESISTANCE_GAIN_PCT = 0.018   # Wyjście na górce/oporze EMA/BB od +1.8% zysku
-HARD_STOP_PCT = 0.014             # Twardy stop -1.4% od wejścia
+BE_TRIGGER_GAIN_PCT = 0.010       # Od +1.0% SL idzie na Break-Even (+0.35%)
+TOP_RESISTANCE_GAIN_PCT = 0.015   # Wyjście na górce/oporze EMA/BB od +1.5% zysku
+HARD_STOP_PCT = 0.011             # Twardy stop -1.1% od wejścia
 EQUITY_DROP_LIMIT_USD = 10.0      # Awaryjny zrzut przy spadku salda o 10 USD od szczytu
 MAX_DAILY_LOSS_USD = 20.0         # Dzienny limit straty -20 USD
 COOLDOWN_AFTER_EXIT_SEC = 900     # 15 min przerwy po zamknięciu pozycji
@@ -359,18 +360,19 @@ def try_enter_bottom():
     c_prev = df.iloc[-2]
     price = c_now["close"]
 
-    if price >= c_now["bb_mid"] or c_now["rsi"] >= 48.0:
+    # Zaostrzony filtr anty-górkowy i anty-wykupieniowy
+    if price >= c_now["bb_mid"] * 0.998 or c_now["rsi"] >= 44.0:
         return
-    if c_now["close"] >= c_now["open"] * 1.007:
+    if c_now["close"] >= c_now["open"] * 1.006:
         return
 
     big_surge, _ = had_recent_big_surge(df)
     recent = df.iloc[-4:]
     trough = recent["low"].min()
-    touched_bottom = (recent["low"] <= recent["bb_lower"] * 1.003).any() or (recent["rsi"].min() <= 40.0)
+    touched_bottom = (recent["low"] <= recent["bb_lower"] * 1.002).any() or (recent["rsi"].min() <= 38.0)
     rebound_pct = (price - trough) / trough if trough > 0 else 0.0
 
-    min_rebound = POST_SURGE_REBOUND_MIN if big_surge else 0.0055
+    min_rebound = POST_SURGE_REBOUND_MIN if big_surge else BASE_REBOUND_MIN
     prev_green = c_prev["close"] > c_prev["open"]
     above_ema9_green = (price > c_now["ema9"]) and (c_now["close"] > c_now["open"])
     reversal_ok = (min_rebound <= rebound_pct <= 0.0160) and (prev_green or above_ema9_green)
@@ -383,22 +385,22 @@ def try_enter_bottom():
         pullback_from_high = (prior_swing_high - trough) / prior_swing_high if prior_swing_high > 0 else 0.0
         if pullback_from_high < POST_SURGE_DIP_PCT:
             return
-        tag = "POST_SURGE_PULLBACK_ENTRY"
+        tag = "STRICT_POST_SURGE_ENTRY"
     elif is_downtrend(df):
         prev_trough = df["low"].iloc[-12:-4].min()
-        higher_low_or_reclaim = (trough >= prev_trough * 0.998) or above_ema9_green
+        higher_low_or_reclaim = (trough >= prev_trough * 1.000) or above_ema9_green
         if not higher_low_or_reclaim:
             return
-        tag = "DOWNTREND_EMA_BOUNCE"
+        tag = "STRICT_DOWNTREND_EMA_ENTRY"
     else:
-        tag = "EMA_BOTTOM_ENTRY"
+        tag = "STRICT_EMA_BOTTOM_ENTRY"
 
     _, free_usdc = get_balances()
     alloc = round(free_usdc * CAPITAL_ALLOCATION_PCT, 2)
     if alloc < MIN_EXCHANGE_NOTIONAL:
         return
 
-    sl_from_trough = trough * 0.994
+    sl_from_trough = trough * 0.996
     sl_cap = price * (1.0 - HARD_STOP_PCT)
     initial_sl = max(sl_from_trough, sl_cap)
 
@@ -427,12 +429,12 @@ def try_enter_bottom():
                     "entry_time": time.time(),
                 }
                 save_json_file(POSITIONS_FILE, lock_pos, active_positions)
-            logging.info(f"🎯 [KUPNO 100%: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
+            logging.info(f"🎯 [KUPNO 100% ZAOSTRZONE: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
 
 
 def monitoring_worker():
     global active_positions, portfolio_state
-    logging.info("🚀 [MONITORING] Aktywny: 100% pozycji idzie w górę | Break-Even + Trailing + górki/opory EMA.")
+    logging.info("🚀 [MONITORING] Aktywny: zaostrzone BE (+1.0%), trailing i górki/opory EMA.")
     last_df_ts = 0.0
     cached_top_resistance = False
 
@@ -494,16 +496,10 @@ def monitoring_worker():
                 pos["be_set"] = True
                 logging.info(f"🛡️ [BREAK-EVEN] SL podniesiony na {current_sl:.8f} (+0.35%) | 100% pozycji nadal w grze.")
 
-            if post_surge:
-                if gain_pct >= 0.045:
-                    current_sl = max(current_sl, peak_p * (1.0 - 0.0065))
-                elif gain_pct >= 0.025:
-                    current_sl = max(current_sl, peak_p * (1.0 - 0.0100))
-            else:
-                if gain_pct >= 0.050:
-                    current_sl = max(current_sl, peak_p * (1.0 - 0.0070))
-                elif gain_pct >= 0.030:
-                    current_sl = max(current_sl, peak_p * (1.0 - 0.0120))
+            if gain_pct >= 0.040:
+                current_sl = max(current_sl, peak_p * (1.0 - 0.0055))
+            elif gain_pct >= 0.025:
+                current_sl = max(current_sl, peak_p * (1.0 - 0.0090))
 
             pos["sl"] = current_sl
 
@@ -512,13 +508,13 @@ def monitoring_worker():
                 df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=100)
                 if df is not None and len(df) >= 90:
                     c = df.iloc[-1]
-                    hit_bb_top = curr_p >= c["bb_upper"] * 0.999
-                    hit_ema_top = (curr_p >= c["ema50"] * 0.998) or (curr_p >= c["ema89"] * 0.998)
-                    overbought_top = c["rsi"] >= (64.0 if post_surge else 66.0)
-                    min_top_gain = 0.015 if post_surge else TOP_RESISTANCE_GAIN_PCT
+                    hit_bb_top = curr_p >= c["bb_upper"] * 0.998
+                    hit_ema_top = (curr_p >= c["ema50"] * 0.997) or (curr_p >= c["ema89"] * 0.997)
+                    rsi_limit = 61.0 if post_surge else 63.0
+                    overbought_top = c["rsi"] >= rsi_limit
                     cached_top_resistance = (
-                        (gain_pct >= min_top_gain)
-                        and (hit_bb_top or (hit_ema_top and overbought_top) or (hit_bb_top and overbought_top))
+                        (gain_pct >= TOP_RESISTANCE_GAIN_PCT)
+                        and (hit_bb_top or (hit_ema_top and overbought_top))
                     )
                 else:
                     cached_top_resistance = False
@@ -568,7 +564,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC Post-Surge & EMA Runner")
+        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC Strict Bottom/Top Runner")
 
     def do_HEAD(self):
         self.send_response(200)
