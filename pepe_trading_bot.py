@@ -1,816 +1,162 @@
-from datetime import datetime, timezone
-from decimal import Decimal
-from http.server import BaseHTTPRequestHandler, HTTPServer
-import json
 import logging
 import os
-import socket
 import sys
-import threading
 import time
-import pandas as pd
 from pybit.unified_trading import HTTP
-import requests
-from requests.adapters import HTTPAdapter
-
-try:
-    sys.stdout.reconfigure(line_buffering=True)
-except Exception:
-    pass
-
-logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
-
-# ==============================================================================
-# SYNCHRONIZACJA CZASU I POŁĄCZENIE
-# ==============================================================================
-socket.setdefaulttimeout(15)
-server_time_offset_sec = 0.0
-
-def sync_bybit_clock():
-    global server_time_offset_sec
-    for url in ["https://api.bybit.eu/v5/market/time", "https://api.bybit.com/v5/market/time"]:
-        try:
-            r = requests.get(url, timeout=5)
-            if r.status_code == 200:
-                data = r.json()
-                if data.get("retCode") == 0:
-                    server_ms = int(data["result"]["timeNano"]) // 1_000_000
-                    local_ms = int(time.time() * 1000)
-                    server_time_offset_sec = (server_ms - local_ms) / 1000.0
-                    logging.info(f"⏱️ Zegar Bybit zsynchronizowany (Offset: {server_time_offset_sec*1000:+.1f} ms)")
-                    return True
-        except Exception:
-            pass
-    return False
-
-# ==============================================================================
-# KONFIGURACJA GŁÓWNA: PEPE/USDC SINE-WAVE RUNNER (MAX KAPITAŁ)
-# ==============================================================================
-BYBIT_API_KEY = os.environ.get("BYBIT_API_KEY", "TUTAJ_TWÓJ_KEY").strip()
-BYBIT_API_SECRET = os.environ.get("BYBIT_API_SECRET", "TUTAJ_TWÓJ_SECRET").strip()
-
-TESTNET = False
-CATEGORY = "spot"
-TARGET_SYMBOL = "PEPEUSDC"
-TARGET_BASE_COIN = "PEPE"
-QUOTE_COIN = "USDC"
-
-CAPITAL_ALLOCATION_PCT = 0.99      # 99% dostępnego USDC (1% rezerwy na zaokrąglenia giełdy)
-MAX_TOTAL_POSITIONS = 1            
-MIN_EXCHANGE_NOTIONAL = 5.2        
-
-MIN_24H_TURNOVER_USD = 30000.0     # Próg płynności dla PEPE/USDC
-USDC_MAX_SPREAD_PCT = 0.0050       # Maksymalny spread 0.50%
-
-# ==============================================================================
-# ZARZĄDZANIE ZYSKIEM I BEZPIECZNIKI
-# ==============================================================================
-EQUITY_DROP_LIMIT_USD = 10.0       # Szczyt salda - 10 USD = NATYCHMIASTOWY ZRZUT DO USDC
-MAX_DAILY_LOSS_USD = 20.0          # Maksymalna dzienna strata (-20 USD)
-DOLLAR_STEP_USD = 15.0             # Schodek zabezpieczania zysku co 15 USD (aktywny po TP1, dopasowany do trailingu od +3%)
-TP1_GAIN_PCT = 0.015               # TP1: sprzedaż 50% przy +1.5% + SL na Break-Even (+0.35%)
-COOLDOWN_AFTER_EXIT_SEC = 900      # 15 minut przerwy po zamknięciu pozycji
-
-APP_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://bybit-bot-i1lw.onrender.com")
-POSITIONS_FILE = "active_spot_positions.json"
-TRADE_HISTORY_FILE = "trade_history.json"
-PORTFOLIO_STATE_FILE = "portfolio_state.json"
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[logging.StreamHandler(sys.stdout)],
 )
 
-lock_pos = threading.RLock()
-lock_history = threading.RLock()
-lock_state = threading.RLock()
-instrument_filters = {}
-last_exit_timestamp = 0.0
+API_KEY = os.environ.get("BYBIT_API_KEY", "TUTAJ_TWÓJ_KEY").strip()
+API_SECRET = os.environ.get("BYBIT_API_SECRET", "TUTAJ_TWÓJ_SECRET").strip()
 
-sync_bybit_clock()
-
-endpoints = [("EU Region / MiCA", "https://api.bybit.eu"), ("Global Mainnet", "https://api.bybit.com")]
-session = None
-for name, url in endpoints:
-    try:
-        s = HTTP(testnet=TESTNET, api_key=BYBIT_API_KEY, api_secret=BYBIT_API_SECRET, recv_window=20000)
-        s.endpoint = url
-        res = s.get_wallet_balance(accountType="UNIFIED")
-        if res.get("retCode") == 0:
-            session = s
-            logging.info(f"✅ POŁĄCZONO Z BYBIT: {name} | Tryb: PEPE/USDC CONFIRMED REVERSAL RUNNER (TRAILING +3.0%)")
-            break
-    except Exception:
-        pass
-
-if not session:
-    session = HTTP(testnet=TESTNET, api_key=BYBIT_API_KEY, api_secret=BYBIT_API_SECRET, recv_window=20000)
-    session.endpoint = "https://api.bybit.eu"
-
-adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-if hasattr(session, "client") and isinstance(session.client, requests.Session):
-    session.client.mount("https://", adapter)
-    session.client.mount("http://", adapter)
-
-def safe_float(val, default=0.0):
-    try:
-        if val is None or str(val).strip() == "":
-            return default
-        return float(val)
-    except (ValueError, TypeError):
-        return default
-
-def get_symbol_lot_filter(symbol):
-    if symbol in instrument_filters:
-        return instrument_filters[symbol]
-    try:
-        res = session.get_instruments_info(category=CATEGORY, symbol=symbol)
-        if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-            lot = res["result"]["list"][0].get("lotSizeFilter", {})
-            step = lot.get("basePrecision") or lot.get("qtyStep") or "1"
-            min_q = lot.get("minOrderQty", "1")
-            instrument_filters[symbol] = (step, min_q)
-            return instrument_filters[symbol]
-    except Exception as e:
-        logging.error(f"Błąd lot filter dla {symbol}: {e}")
-    return "1", "1"
-
-def format_qty_with_step(raw_qty, qty_step_str, min_qty_str):
-    try:
-        qty_dec = Decimal(str(raw_qty))
-        step_dec = Decimal(str(qty_step_str))
-        min_dec = Decimal(str(min_qty_str))
-        floored = (qty_dec // step_dec) * step_dec if step_dec > 0 else qty_dec
-        if floored < min_dec:
-            return None
-        norm = step_dec.normalize()
-        exp = norm.as_tuple().exponent
-        return f"{floored:.{abs(exp)}f}" if exp < 0 else f"{int(floored)}"
-    except Exception:
-        return None
+CATEGORY = "spot"
+SYMBOL = "PEPEUSDC"
+BASE_COIN = "PEPE"
+QUOTE_COIN = "USDC"
 
 # ==============================================================================
-# STAN PORTFELA I HISTORIA
+# PROSTE PARAMETRY PĘTLI: KUP NISKO -> SPRZEDAJ PO COFNIĘCIU ZE SZCZYTU -> POWTÓRKA
 # ==============================================================================
-def load_portfolio_state():
-    if os.path.exists(PORTFOLIO_STATE_FILE):
-        try:
-            with open(PORTFOLIO_STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"peak_total_equity": 0.0}
+CAPITAL_PCT = 0.99          # 99% wolnego USDC (1% bufor na zaokrąglenia)
+DIP_BUY_PCT = 0.022         # Kup po spadku o min. 2.2% od punktu odniesienia
+REBOUND_FROM_LOW = 0.0035   # Odbicie o +0.35% od lokalnego dołka (potwierdzenie zawrócenia)
+TRAIL_SELL_PCT = 0.009      # Sprzedaj, gdy cena cofnie się o 0.9% od osiągniętego maksimum
+MIN_NET_PROFIT_PCT = 0.004  # Nie sprzedawaj w pętli poniżej +0.4% (ochrona przed prowizjami ~0.2%)
+HARD_STOP_PCT = 0.015       # Twardy stop -1.5% od ceny zakupu w razie dalszego zjazdu
+COOLDOWN_SEC = 120          # 2 minuty przerwy między cyklami
+POLL_SEC = 3                # Odpytywanie ceny co 3 sekundy
 
-def save_portfolio_state(state):
-    with lock_state:
-        try:
-            with open(PORTFOLIO_STATE_FILE, "w") as f:
-                json.dump(state, f, indent=4)
-        except Exception as e:
-            logging.error(f"Błąd zapisu portfolio_state: {e}")
+session = HTTP(
+    testnet=False,
+    api_key=API_KEY,
+    api_secret=API_SECRET,
+    recv_window=20000,
+)
+session.endpoint = "https://api.bybit.eu"
 
-portfolio_state = load_portfolio_state()
 
-def load_positions():
-    if os.path.exists(POSITIONS_FILE):
-        try:
-            with open(POSITIONS_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-def save_positions(positions):
-    with lock_pos:
-        try:
-            with open(POSITIONS_FILE, "w") as f:
-                json.dump(positions, f, indent=4)
-        except Exception as e:
-            logging.error(f"Błąd zapisu pozycji: {e}")
-
-active_positions = load_positions()
-
-def load_trade_history():
-    if os.path.exists(TRADE_HISTORY_FILE):
-        try:
-            with open(TRADE_HISTORY_FILE, "r") as f:
-                data = json.load(f)
-                if "trades_log" not in data:
-                    data["trades_log"] = []
-                if "daily" not in data:
-                    data["daily"] = {}
-                return data
-        except Exception:
-            pass
-    return {"total_realized_usd": 0.0, "total_trades": 0, "wins": 0, "losses": 0, "trades_log": [], "daily": {}}
-
-def save_trade_history(history):
-    with lock_history:
-        try:
-            with open(TRADE_HISTORY_FILE, "w") as f:
-                json.dump(history, f, indent=4)
-        except Exception as e:
-            logging.error(f"Błąd zapisu historii: {e}")
-
-trade_history = load_trade_history()
-
-def record_closed_trade(symbol, strat, buy_price, sell_price, qty, reason, set_cooldown=True):
-    global trade_history, last_exit_timestamp
-    if set_cooldown:
-        last_exit_timestamp = time.time()
-    with lock_history:
-        raw_pnl_usd = (sell_price - buy_price) * qty
-        fee_est = (buy_price * qty + sell_price * qty) * 0.001
-        pnl_usd = round(raw_pnl_usd - fee_est, 2)
-        pnl_pct = (pnl_usd / (buy_price * qty)) if (buy_price * qty) > 0 else 0.0
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        now_ts = time.time()
-
-        trade_history["total_realized_usd"] = round(trade_history.get("total_realized_usd", 0.0) + pnl_usd, 2)
-        trade_history["total_trades"] = trade_history.get("total_trades", 0) + 1
-
-        if "daily" not in trade_history:
-            trade_history["daily"] = {}
-        if today_str not in trade_history["daily"]:
-            trade_history["daily"][today_str] = {"realized_usd": 0.0, "trades": 0}
-
-        trade_history["daily"][today_str]["realized_usd"] = round(trade_history["daily"][today_str]["realized_usd"] + pnl_usd, 2)
-        trade_history["daily"][today_str]["trades"] += 1
-
-        if pnl_usd >= 0:
-            trade_history["wins"] = trade_history.get("wins", 0) + 1
-        else:
-            trade_history["losses"] = trade_history.get("losses", 0) + 1
-
-        trade_history["trades_log"].append({
-            "timestamp": now_ts, "symbol": symbol, "turnover": round((buy_price + sell_price) * qty, 2),
-            "fee": round(fee_est, 4), "gross_pnl": round(raw_pnl_usd, 2), "net_pnl": pnl_usd,
-            "reason": reason
-        })
-
-        if len(trade_history["trades_log"]) > 250:
-            trade_history["trades_log"] = trade_history["trades_log"][-250:]
-
-        save_trade_history(trade_history)
-        sign = "+" if pnl_usd >= 0 else ""
-        logging.info(f"📊 [BILANS TRANSAKCJI] {symbol} | Wynik: {sign}{pnl_usd:.2f} USD ({sign}{pnl_pct*100:.2f}%) | {reason}")
-
-def get_today_pnl(curr_pepe_price=0.0):
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    with lock_history:
-        realized_today = trade_history.get("daily", {}).get(today_str, {}).get("realized_usd", 0.0)
-
-    unrealized_today = 0.0
-    if curr_pepe_price > 0:
-        with lock_pos:
-            pos = active_positions.get(TARGET_SYMBOL)
-            if pos:
-                bp = pos["buy_price"]
-                qty_f = safe_float(pos.get("qty", 0.0))
-                unrealized_today += (curr_pepe_price - bp) * qty_f
-
-    return realized_today, unrealized_today, (realized_today + unrealized_today)
-
-# ==============================================================================
-# WSKAŹNIKI I DANE RYNKOWE DLA PEPE/USDC
-# ==============================================================================
-def get_pepe_ticker():
-    try:
-        res = session.get_tickers(category=CATEGORY, symbol=TARGET_SYMBOL)
-        if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-            return res["result"]["list"][0]
-    except Exception as e:
-        logging.warning(f"Błąd pobierania tickera PEPEUSDC: {e}")
-    return None
-
-def get_balances():
-    if not session:
-        return 0.0, 0.0
-    try:
-        res = session.get_wallet_balance(accountType="UNIFIED")
-        if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-            ad = res["result"]["list"][0]
-            te = safe_float(ad.get("totalEquity"))
-            fu = 0.0
-            for c in ad.get("coin", []):
-                if c.get("coin") == QUOTE_COIN:
-                    avail = c.get("availableToWithdraw")
-                    fu = safe_float(avail) if avail else safe_float(c.get("equity"))
-                    break
-            return te, fu
-    except Exception:
-        pass
-    return 0.0, 0.0
-
-def get_pepe_available_balance():
-    if not session:
-        return 0.0
-    try:
-        res = session.get_wallet_balance(accountType="UNIFIED", coin=TARGET_BASE_COIN)
-        if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-            for c in res["result"]["list"][0].get("coin", []):
-                if c.get("coin") == TARGET_BASE_COIN:
-                    return max(safe_float(c.get("walletBalance")), safe_float(c.get("availableToWithdraw")))
-    except Exception:
-        pass
+def get_last_price() -> float:
+    res = session.get_tickers(category=CATEGORY, symbol=SYMBOL)
+    if res.get("retCode") == 0 and res.get("result", {}).get("list"):
+        return float(res["result"]["list"][0]["lastPrice"])
     return 0.0
 
-def calculate_rsi(series, period=14):
-    delta = series.diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=period).mean()
-    return 100 - (100 / (1 + (gain / loss)))
 
-def get_market_data_no_cache(symbol, interval="15", limit=200):
-    try:
-        res = session.get_kline(category=CATEGORY, symbol=symbol, interval=interval, limit=limit)
-        candles = res.get("result", {}).get("list", [])
-        if not candles:
-            return None
-        df = pd.DataFrame(candles, columns=["startTime", "open", "high", "low", "close", "volume", "turnover"])
-        df = df.iloc[::-1].reset_index(drop=True)
-        for col in ["open", "high", "low", "close", "volume"]:
-            df[col] = df[col].astype(float)
-        
-        df['ema9'] = df['close'].ewm(span=9, adjust=False).mean()
-        df['ema21'] = df['close'].ewm(span=21, adjust=False).mean()
-        df['ema50'] = df['close'].ewm(span=50, adjust=False).mean()
-        df['ema89'] = df['close'].ewm(span=89, adjust=False).mean()
-        df['ema200'] = df['close'].ewm(span=200, adjust=False).mean()
-        df['rsi'] = calculate_rsi(df['close'], period=14)
-        df['vol_ma20'] = df['volume'].rolling(window=20).mean()
+def get_free_quote() -> float:
+    res = session.get_wallet_balance(accountType="UNIFIED", coin=QUOTE_COIN)
+    if res.get("retCode") == 0 and res.get("result", {}).get("list"):
+        for c in res["result"]["list"][0].get("coin", []):
+            if c.get("coin") == QUOTE_COIN:
+                avail = c.get("availableToWithdraw")
+                return float(avail) if avail else float(c.get("equity", 0.0))
+    return 0.0
 
-        df['bb_mid'] = df['close'].rolling(20).mean()
-        df['bb_std'] = df['close'].rolling(20).std()
-        df['bb_lower'] = df['bb_mid'] - (2.0 * df['bb_std'])
-        df['bb_upper'] = df['bb_mid'] + (2.0 * df['bb_std'])
-        
-        return df
-    except Exception:
-        return None
 
-def is_btc_market_healthy():
-    try:
-        df_btc = get_market_data_no_cache("BTCUSDC", interval="5", limit=5)
-        if df_btc is not None and len(df_btc) >= 3:
-            c = df_btc.iloc[-1]
-            candle_change = (c['close'] - c['open']) / c['open']
-            if candle_change <= -0.015:
-                logging.warning(f"⚠️ [BTC GUARD] Tąpnięcie 5M na BTC: {candle_change*100:.2f}%. Wstrzymuję zakupy PEPE.")
-                return False
-    except Exception:
-        pass
-    return True
+def get_base_qty() -> float:
+    res = session.get_wallet_balance(accountType="UNIFIED", coin=BASE_COIN)
+    if res.get("retCode") == 0 and res.get("result", {}).get("list"):
+        for c in res["result"]["list"][0].get("coin", []):
+            if c.get("coin") == BASE_COIN:
+                return float(c.get("walletBalance", 0.0))
+    return 0.0
 
-# ==============================================================================
-# NIEZAWODNY ZRZUT PEPE DO USDC
-# ==============================================================================
-def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
-    try:
-        session.cancel_all_orders(category=CATEGORY, symbol=TARGET_SYMBOL)
-    except Exception:
-        pass
-    time.sleep(0.15)
 
-    bal = get_pepe_available_balance()
-    ticker = get_pepe_ticker()
-    curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
+def main():
+    price = get_last_price()
+    while price <= 0:
+        time.sleep(POLL_SEC)
+        price = get_last_price()
 
-    target_qty = min(bal, qty_to_sell) if qty_to_sell else bal
-    if (target_qty * curr_p) < MIN_EXCHANGE_NOTIONAL:
-        return True
+    state = "WAITING_TO_BUY"
+    anchor_price = price     # Punkt odniesienia do spadku (początkowo start, potem cena sprzedaży)
+    local_low = price        # Najniższy punkt w fazie oczekiwania na zakup
+    buy_price = 0.0
+    peak_price = 0.0         # Bieżące maksimum w fazie trzymania pozycji
+    last_action_ts = 0.0
 
-    step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
-    sell_qty = format_qty_with_step(target_qty, step, minq)
-
-    if sell_qty:
-        res = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=sell_qty)
-        if res.get("retCode") == 0:
-            logging.info(f"✅ [SPRZEDAŻ PEPE UDANA] Ilość: {sell_qty} | Cena: ~{curr_p:.8f} | {reason}")
-            return True
-
-    fallback_qty = format_qty_with_step(target_qty * 0.995, step, minq)
-    if fallback_qty:
-        res2 = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=fallback_qty)
-        if res2.get("retCode") == 0:
-            logging.info(f"✅ [SPRZEDAŻ PEPE FALLBACK] Ilość: {fallback_qty} | Cena: ~{curr_p:.8f} | {reason}")
-            return True
-
-    logging.error(f"❌ [BŁĄD SPRZEDAŻY] Nie udało się sprzedać {TARGET_SYMBOL}!")
-    return False
-
-def emergency_close_all_portfolio(reason="Emergency"):
-    logging.error(f"🛑🛑🛑 [AWARYJNY ZRZUT PORTFELA DO USDC] Powód: {reason}")
-    try:
-        ticker = get_pepe_ticker()
-        curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
-        with lock_pos:
-            pos = active_positions.get(TARGET_SYMBOL)
-        bp = pos["buy_price"] if pos else curr_p
-        qty_f = get_pepe_available_balance()
-
-        if force_exit_pepe_to_usdc(None, reason) and qty_f > 0 and curr_p > 0:
-            record_closed_trade(TARGET_SYMBOL, "EMERGENCY", bp, curr_p, qty_f, reason, set_cooldown=True)
-    except Exception as e:
-        logging.error(f"Błąd zrzutu awaryjnego: {e}")
-    finally:
-        sync_positions_from_bybit()
-
-def sync_positions_from_bybit():
-    global active_positions
-    if not session:
-        return
-    try:
-        with lock_pos:
-            bal = get_pepe_available_balance()
-            ticker = get_pepe_ticker()
-            curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
-
-            if (bal * curr_p) < MIN_EXCHANGE_NOTIONAL:
-                if TARGET_SYMBOL in active_positions:
-                    del active_positions[TARGET_SYMBOL]
-                    save_positions(active_positions)
-                return
-
-            if TARGET_SYMBOL not in active_positions:
-                step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
-                q_str = format_qty_with_step(bal, step, minq)
-                if q_str:
-                    active_positions[TARGET_SYMBOL] = {
-                        "strategy": "RECOVERED",
-                        "buy_price": curr_p,
-                        "peak_price": curr_p,
-                        "qty": q_str,
-                        "initial_qty": q_str,
-                        "trailing_sl": curr_p * 0.986,
-                        "entry_time": time.time(),
-                        "locked_dollar_floor": 0.0,
-                        "peak_pnl_usd": 0.0,
-                        "tp1_executed": False
-                    }
-                    save_positions(active_positions)
-                    logging.warning(f"🚨 [SYNC] Odzyskano pozycję {TARGET_SYMBOL}: {q_str} szt. po ~{curr_p:.8f}")
-    except Exception as e:
-        logging.error(f"Błąd synchronizacji Bybit: {e}")
-
-# ==============================================================================
-# STRATEGIA Z POTWIERDZENIEM ODWRÓCENIA DLA PEPE/USDC (BEZ ŁAPANIA NOŻA)
-# ==============================================================================
-def run_pepe_sniper_strategy():
-    global active_positions, last_exit_timestamp
-    with lock_pos:
-        if TARGET_SYMBOL in active_positions:
-            return
-
-    now_ts = time.time()
-    if (now_ts - last_exit_timestamp) < COOLDOWN_AFTER_EXIT_SEC:
-        return
-
-    ticker = get_pepe_ticker()
-    if not ticker:
-        return
-
-    curr_p_ticker = safe_float(ticker.get("lastPrice"), 0.0)
-    _, _, total_today = get_today_pnl(curr_p_ticker)
-    if total_today <= -MAX_DAILY_LOSS_USD:
-        return
-
-    turnover_24h = safe_float(ticker.get("turnover24h", 0.0))
-    if turnover_24h < MIN_24H_TURNOVER_USD:
-        return
-
-    bid = safe_float(ticker.get("bid1Price"))
-    ask = safe_float(ticker.get("ask1Price"))
-    if bid <= 0 or ask <= 0 or ((ask - bid) / bid) > USDC_MAX_SPREAD_PCT:
-        return
-
-    df = get_market_data_no_cache(TARGET_SYMBOL, interval="15", limit=200)
-    if df is None or len(df) < 60:
-        return
-
-    try:
-        c_now = df.iloc[-1]   # Świeca bieżąca 15M
-        c = df.iloc[-2]       # Poprzednia zamknięta świeca 15M
-        curr_price = c_now['close']
-
-        # ======================================================================
-        # ŻELAZNA BARIERA ANTY-SZCZYTOWA (NIGDY NIE KUPUJ GÓRKI SINUSOIDY)
-        # ======================================================================
-        if curr_price >= c_now['bb_mid']:
-            return
-
-        if c_now['rsi'] >= 48.0:
-            return
-
-        if c_now['close'] >= (c_now['open'] * 1.007):
-            return
-
-        # ======================================================================
-        # TRYB 1: CONFIRMED_SINE_BOTTOM (POTWIERDZONE ODBICIE Z DOŁKA SINUSOIDY)
-        # ======================================================================
-        recent_4 = df.iloc[-4:]
-        touched_lower_bb = (recent_4['low'] <= recent_4['bb_lower'] * 1.003).any()
-        rsi_dipped = (recent_4['rsi'].min() <= 40.0)
-        recent_trough = recent_4['low'].min()
-
-        rebound_from_trough = (curr_price - recent_trough) / recent_trough if recent_trough > 0 else 0.0
-        solid_bounce = (0.0055 <= rebound_from_trough <= 0.0145)
-
-        prev_candle_green = (c['close'] > c['open']) and (c['low'] >= recent_trough)
-        reclaimed_ema9 = (curr_price > c_now['ema9']) and (c_now['close'] > c_now['open'])
-        reversal_confirmed = prev_candle_green or reclaimed_ema9
-
-        is_sine_wave_bottom = (touched_lower_bb or rsi_dipped) and solid_bounce and reversal_confirmed
-
-        # ======================================================================
-        # TRYB 2: CAPITULATION_SNIPER (GŁĘBOKI ZRZUT KAPITULACYJNY "V-SHAPE")
-        # ======================================================================
-        c_is_red = c['close'] < c['open']
-        c_drop_pct = (c['open'] - c['close']) / c['open'] if c_is_red else 0.0
-        vol_ratio = (c['volume'] / c['vol_ma20']) if (c['vol_ma20'] and c['vol_ma20'] > 0) else 1.0
-
-        is_panic_dump = (
-            c_is_red and 
-            (c_drop_pct >= 0.018) and 
-            (vol_ratio >= 1.8) and 
-            (c['low'] <= c['bb_lower'] * 1.002)
-        )
-        rebound_from_low = (curr_price - c['low']) / c['low'] if c['low'] > 0 else 0.0
-        is_capitulation = (
-            is_panic_dump and 
-            (0.0055 <= rebound_from_low <= 0.0140) and 
-            (c_now['close'] > c_now['open']) and 
-            (c_now['rsi'] <= 38.0)
-        )
-
-        if not (is_sine_wave_bottom or is_capitulation):
-            return
-
-        if is_capitulation:
-            tag = "CAPITULATION_SNIPER"
-            swing_low = c['low']
-        else:
-            tag = "CONFIRMED_SINE_BOTTOM"
-            swing_low = recent_trough
-
-        # ======================================================================
-        # EGZEKUCJA ZAKUPU ZA MAKSYMALNĄ DOSTĘPNĄ KWOTĘ USDC (99%)
-        # ======================================================================
-        total_equity, free_usdc = get_balances()
-        target_allocation = round(free_usdc * CAPITAL_ALLOCATION_PCT, 2)
-
-        if target_allocation < MIN_EXCHANGE_NOTIONAL:
-            logging.warning(f"⚠️ Za mało wolnych środków USDC ({free_usdc:.2f}$) na zakup PEPE.")
-            return
-
-        calculated_sl = swing_low * 0.994
-        hard_sl_cap = curr_price * 0.986
-        initial_sl = max(calculated_sl, hard_sl_cap)
-
-        res = session.place_order(
-            category=CATEGORY,
-            symbol=TARGET_SYMBOL,
-            side="Buy",
-            orderType="Market",
-            qty=f"{target_allocation:.2f}"
-        )
-        if res.get("retCode") == 0:
-            time.sleep(0.5)
-            actual_pepe_bal = get_pepe_available_balance()
-            step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
-            est_qty = actual_pepe_bal if actual_pepe_bal > 0 else (target_allocation / curr_price)
-            q_str = format_qty_with_step(est_qty, step, minq)
-            if q_str:
-                with lock_pos:
-                    active_positions[TARGET_SYMBOL] = {
-                        "strategy": tag,
-                        "buy_price": curr_price,
-                        "peak_price": curr_price,
-                        "qty": q_str,
-                        "initial_qty": q_str,
-                        "trailing_sl": initial_sl,
-                        "entry_time": time.time(),
-                        "locked_dollar_floor": 0.0,
-                        "peak_pnl_usd": 0.0,
-                        "tp1_executed": False
-                    }
-                    save_positions(active_positions)
-                logging.info(f"🎯🔥 [POTWIERDZONY DOŁEK: {tag}] Kwota: {target_allocation:.2f}$ | Cena: {curr_price:.8f} | SL pod dnem: {initial_sl:.8f}")
-        else:
-            logging.error(f"❌ Błąd kupna PEPEUSDC: {res.get('retMsg')}")
-
-    except Exception as e:
-        logging.error(f"Błąd analizy PEPEUSDC: {e}")
-
-# ==============================================================================
-# MONITORING: 50% TP1 PRZY +1.5% (BE +0.35% DO +3.0%), TRAILING OD +3.0%
-# ==============================================================================
-def monitoring_worker():
-    global active_positions, portfolio_state
-    logging.info("🚀 [SYSTEM] Uruchomiono monitoring: TP1 przy +1.5% (BE +0.35% do +3.0%), Trailing od +3.0% (1.20%).")
+    logging.info(f"Start pętli na {SYMBOL} | Cena startowa: {price:.8f}")
 
     while True:
         try:
-            with lock_pos:
-                pos = active_positions.get(TARGET_SYMBOL)
-
-            ticker = get_pepe_ticker()
-            c_curr = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
-            total_eq, free_usdc = get_balances()
-
-            # ------------------------------------------------------------------
-            # 1. NADRZĘDNA BLOKADA SALDA PORTFELA (SZCZYT - 10$ = ZRZUT DO USDC)
-            # ------------------------------------------------------------------
-            if total_eq > 0:
-                current_peak = portfolio_state.get("peak_total_equity", 0.0)
-
-                if total_eq > current_peak:
-                    portfolio_state["peak_total_equity"] = total_eq
-                    save_portfolio_state(portfolio_state)
-                    current_peak = total_eq
-                    logging.info(f"👑 [SZCZYT SALDA] Portfel: {total_eq:.2f}$ | Obrona salda przy: {total_eq - EQUITY_DROP_LIMIT_USD:.2f}$")
-
-                if pos is not None and current_peak > 0:
-                    if total_eq <= (current_peak - EQUITY_DROP_LIMIT_USD):
-                        emergency_close_all_portfolio(f"Master Equity Drop (-{EQUITY_DROP_LIMIT_USD:.0f}$ ze szczytu {current_peak:.2f}$)")
-                        portfolio_state["peak_total_equity"] = total_eq
-                        save_portfolio_state(portfolio_state)
-                        time.sleep(2.0)
-                        continue
-
-            # ------------------------------------------------------------------
-            # 2. DZIENNY LIMIT STRATY (-20 USD)
-            # ------------------------------------------------------------------
-            _, _, total_today = get_today_pnl(c_curr)
-            if total_today <= -MAX_DAILY_LOSS_USD and pos is not None:
-                emergency_close_all_portfolio("Daily Loss Limit Hit (-20 USD)")
-                time.sleep(2.0)
-                continue
-
-            if not pos or c_curr <= 0:
-                time.sleep(1.0)
-                continue
-
-            # ------------------------------------------------------------------
-            # 3. PROWADZENIE POZYCJI: CZĘŚCIOWY ZYSK NA WZROŚCIE, SPRZEDAŻ NA SPADKU
-            # ------------------------------------------------------------------
-            bp = pos["buy_price"]
-            qty_f = safe_float(pos.get("qty", 0.0))
-            gain_pct = (c_curr - bp) / bp
-
-            curr_value = c_curr * qty_f
-            trade_cost = bp * qty_f
-            net_pnl_usd = (curr_value - trade_cost) - (trade_cost + curr_value) * 0.001
-
-            peak_p = max(pos.get("peak_price", bp), c_curr)
-            pos["peak_price"] = peak_p
-
-            peak_pnl = max(pos.get("peak_pnl_usd", 0.0), net_pnl_usd)
-            pos["peak_pnl_usd"] = peak_pnl
-
-            # ------------------------------------------------------------------
-            # KROK A: TP1 PRZY +1.5% -> SPRZEDAJEMY TYLKO 50%, SL NA BREAK-EVEN (+0.35%)
-            # ------------------------------------------------------------------
-            if gain_pct >= TP1_GAIN_PCT and not pos.get("tp1_executed", False):
-                half_qty = qty_f / 2.0
-                step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
-                half_qty_str = format_qty_with_step(half_qty, step, minq)
-
-                if half_qty_str and force_exit_pepe_to_usdc(safe_float(half_qty_str), "TP1 (50% PEPE sprzedane w zysku, 50% rośnie dalej)"):
-                    sold_qty_f = safe_float(half_qty_str)
-                    record_closed_trade(TARGET_SYMBOL, pos.get("strategy"), bp, c_curr, sold_qty_f, "TP1 (50% zysku zrealizowane)", set_cooldown=False)
-                    pos["tp1_executed"] = True
-                    remaining_qty = format_qty_with_step(qty_f - sold_qty_f, step, minq)
-                    pos["qty"] = remaining_qty or half_qty_str
-                    pos["trailing_sl"] = bp * 1.0035  # Break-Even (+0.35%) utrzymywany aż do +3.0%
-                    logging.info(f"💎💰 [TP1 ZREALIZOWANE] PEPE | 50% w USDC! SL na Break-Even ({pos['trailing_sl']:.8f}) do +3.0%. Reszta jedzie dalej!")
-                    save_positions(active_positions)
-                    qty_f = safe_float(pos["qty"])
-
-            # Rejestracja schodka wielokrotności 15 USD (aktywna po TP1)
-            if pos.get("tp1_executed", False) and net_pnl_usd >= DOLLAR_STEP_USD:
-                current_multiple = (net_pnl_usd // DOLLAR_STEP_USD) * DOLLAR_STEP_USD
-                if current_multiple > pos.get("locked_dollar_floor", 0.0):
-                    pos["locked_dollar_floor"] = current_multiple
-                    logging.info(f"🔒💰 [SCHODEK {DOLLAR_STEP_USD:.0f}$] PEPE | Zysk pozostałej połowy: +{net_pnl_usd:.2f}$! Zablokowano podłogę: +{current_multiple:.2f}$!")
-
-            locked_floor = pos.get("locked_dollar_floor", 0.0)
-            current_sl = pos.get("trailing_sl", bp * 0.986)
-
-            # ------------------------------------------------------------------
-            # KROK B: TRAILING STOP OD +3.0% (DO +3.0% TRZYMAMY BREAK-EVEN +0.35%)
-            # ------------------------------------------------------------------
-            if gain_pct >= 0.050:
-                current_sl = max(current_sl, peak_p * (1.0 - 0.0070))
-            elif gain_pct >= 0.030:
-                current_sl = max(current_sl, peak_p * (1.0 - 0.0120))
-
-            pos["trailing_sl"] = current_sl
-
-            trigger_exit = False
-            exit_reason = ""
-
-            # 1. Spadek zysku poniżej zablokowanego schodka dolarowego (po TP1)
-            if locked_floor >= DOLLAR_STEP_USD and net_pnl_usd < (locked_floor - 0.35):
-                trigger_exit = True
-                exit_reason = f"Obrona schodka {DOLLAR_STEP_USD:.0f}$ przy spadku (Zysk: +{net_pnl_usd:.2f}$ | Próg: +{locked_floor:.2f}$)"
-
-            # 2. Spadek ceny poniżej Trailing Stop / Break-Even / Stop Loss pod dnem
-            elif c_curr <= current_sl:
-                trigger_exit = True
-                exit_reason = f"Sprzedaż na spadku / Trailing SL (Wynik: {gain_pct*100:+.2f}%)"
-
-            if trigger_exit:
-                if force_exit_pepe_to_usdc(None, exit_reason):
-                    record_closed_trade(TARGET_SYMBOL, pos.get("strategy"), bp, c_curr, qty_f, exit_reason, set_cooldown=True)
-                    with lock_pos:
-                        if TARGET_SYMBOL in active_positions:
-                            del active_positions[TARGET_SYMBOL]
-                        save_positions(active_positions)
-
-        except Exception as e:
-            logging.error(f"Błąd monitoringu PEPEUSDC: {e}")
-        time.sleep(1.0)
-
-# ==============================================================================
-# PĘTLA GŁÓWNA
-# ==============================================================================
-def bot_loop():
-    sync_positions_from_bybit()
-    t_mon = threading.Thread(target=monitoring_worker, daemon=True)
-    t_mon.start()
-
-    last_print = 0
-    last_hourly_sync = time.time()
-
-    while True:
-        try:
+            price = get_last_price()
             now = time.time()
-            if now - last_hourly_sync >= 3600:
-                sync_bybit_clock()
-                last_hourly_sync = now
+            if price <= 0 or (now - last_action_ts) < COOLDOWN_SEC:
+                time.sleep(POLL_SEC)
+                continue
 
-            sync_positions_from_bybit()
+            if state == "WAITING_TO_BUY":
+                # Śledzimy spadek i pilnujemy, by punkt odniesienia nie odjeżdżał przy boczniaku
+                if price < local_low:
+                    local_low = price
+                if price > anchor_price:
+                    anchor_price = price
 
-            ticker = get_pepe_ticker()
-            curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
-            realized_d, unrealized_d, total_day_pnl = get_today_pnl(curr_p)
-            daily_limit_hit = total_day_pnl <= -MAX_DAILY_LOSS_USD
+                dropped_enough = price <= anchor_price * (1.0 - DIP_BUY_PCT)
+                bounced_from_low = price >= local_low * (1.0 + REBOUND_FROM_LOW)
 
-            with lock_pos:
-                pos = active_positions.get(TARGET_SYMBOL)
+                if dropped_enough and bounced_from_low:
+                    usdc_to_spend = round(get_free_quote() * CAPITAL_PCT, 2)
+                    if usdc_to_spend >= 5.2:
+                        order = session.place_order(
+                            category=CATEGORY,
+                            symbol=SYMBOL,
+                            side="Buy",
+                            orderType="Market",
+                            qty=f"{usdc_to_spend:.2f}",
+                        )
+                        if order.get("retCode") == 0:
+                            time.sleep(0.5)
+                            buy_price = price
+                            peak_price = price
+                            state = "HOLDING"
+                            last_action_ts = time.time()
+                            logging.info(f"KUPNO po {buy_price:.8f} za {usdc_to_spend:.2f} {QUOTE_COIN}")
 
-            if now - last_print >= 25:
-                total_eq, free_usdc = get_balances()
-                peak_eq = portfolio_state.get("peak_total_equity", total_eq)
-                status_circuit = "🛑 [ZABLOKOWANY - LIMIT -20$]" if daily_limit_hit else "✅ Aktywny"
-                stop_floor_eq = max(0.0, peak_eq - EQUITY_DROP_LIMIT_USD)
+            elif state == "HOLDING":
+                if price > peak_price:
+                    peak_price = price
 
-                logging.info("--------------------------------------------------------------------------------")
-                logging.info(f"🐸 [PEPE RUNNER] Cena PEPE: {curr_p:.8f} | Saldo: {total_eq:.2f}$ | Szczyt: {peak_eq:.2f}$ (Obrona: {stop_floor_eq:.2f}$) | Wolne USDC: {free_usdc:.2f}$")
-                logging.info(f"📅 [BILANS DNIA] Dzisiaj: {total_day_pnl:+.2f}$ | Status: {status_circuit}")
-                if pos and curr_p > 0:
-                    pnl_pct = ((curr_p - pos["buy_price"]) / pos["buy_price"]) * 100
-                    pnl_usd = (curr_p - pos["buy_price"]) * safe_float(pos.get("qty", 0.0))
-                    tp_status = " [TP1 50% W KIESZENI]" if pos.get("tp1_executed", False) else ""
-                    min_elapsed = int((now - pos.get("entry_time", now)) / 60)
-                    logging.info(f"📈 [POZYCJA PEPE] ({pos.get('strategy')}) Wejście: {pos['buy_price']:.8f} | Zysk: {pnl_usd:+.2f}$ ({pnl_pct:+.2f}%){tp_status} | Czas: {min_elapsed}m | SL: {pos.get('trailing_sl', 0):.8f}")
-                logging.info("--------------------------------------------------------------------------------")
-                last_print = now
+                gain_pct = (price - buy_price) / buy_price
+                drop_from_peak = (peak_price - price) / peak_price
 
-            if not daily_limit_hit and is_btc_market_healthy():
-                run_pepe_sniper_strategy()
+                hit_trailing_top = (
+                    (drop_from_peak >= TRAIL_SELL_PCT)
+                    and (gain_pct >= MIN_NET_PROFIT_PCT)
+                )
+                hit_hard_stop = gain_pct <= -HARD_STOP_PCT
+
+                if hit_trailing_top or hit_hard_stop:
+                    qty = get_base_qty()
+                    if qty > 0:
+                        # Zaokrąglenie do pełnych sztuk dla PEPE; przy innych monetach lepiej pobrać qtyStep z instruments-info
+                        sell_qty = str(int(qty))
+                        if int(sell_qty) > 0:
+                            order = session.place_order(
+                                category=CATEGORY,
+                                symbol=SYMBOL,
+                                side="Sell",
+                                orderType="Market",
+                                qty=sell_qty,
+                            )
+                            if order.get("retCode") == 0:
+                                reason = "TRAIL_TOP" if hit_trailing_top else "HARD_STOP"
+                                logging.info(
+                                    f"SPRZEDAŻ ({reason}) po {price:.8f} | Max: {peak_price:.8f} | Zmiana: {gain_pct*100:+.2f}%"
+                                )
+                                anchor_price = price
+                                local_low = price
+                                state = "WAITING_TO_BUY"
+                                last_action_ts = time.time()
 
         except Exception as e:
-            logging.error(f"Błąd głównej pętli: {e}")
-        time.sleep(5)
+            logging.error(f"Błąd pętli: {e}")
 
-def self_ping_loop():
-    while True:
-        time.sleep(300)
-        try:
-            requests.get(APP_URL, timeout=10)
-        except Exception:
-            pass
+        time.sleep(POLL_SEC)
 
-class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC Confirmed Reversal Runner (Trailing +3.0%)")
-    def do_HEAD(self):
-        self.send_response(200)
-        self.end_headers()
-
-def run_health_server():
-    port = int(os.environ.get("PORT", 8080))
-    httpd = HTTPServer(('', port), HealthHandler)
-    httpd.serve_forever()
 
 if __name__ == "__main__":
-    t_bot = threading.Thread(target=bot_loop, daemon=True)
-    t_bot.start()
-    t_ping = threading.Thread(target=self_ping_loop, daemon=True)
-    t_ping.start()
-    run_health_server()
+    main()
