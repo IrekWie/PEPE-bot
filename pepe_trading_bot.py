@@ -31,10 +31,11 @@ TARGET_BASE_COIN = "PEPE"
 QUOTE_COIN = "USDC"
 INTERVAL = "15"
 
-CAPITAL_ALLOCATION_PCT = 0.99
+CAPITAL_ALLOCATION_PCT = 0.96
 MIN_EXCHANGE_NOTIONAL = 5.2
 MIN_24H_TURNOVER_USD = 30000.0
 USDC_MAX_SPREAD_PCT = 0.0050
+INSUFFICIENT_BALANCE_COOLDOWN_SEC = 60
 
 # Zaostrzone parametry wejść na dole i wyjść na górce (100% pozycji w grze)
 SURGE_LOOKBACK_CANDLES = 24       # 24 świece 15M = 6h podglądu poprzedniego rajdu
@@ -67,6 +68,7 @@ lock_history = threading.RLock()
 lock_state = threading.RLock()
 instrument_filters = {}
 last_exit_timestamp = 0.0
+insufficient_balance_until = 0.0
 
 session = HTTP(
     testnet=TESTNET,
@@ -246,7 +248,6 @@ def get_market_data(symbol, interval=INTERVAL, limit=220):
         for col in ["open", "high", "low", "close", "volume"]:
             df[col] = df[col].astype(float)
 
-        # Linie jak na wykresie Bybit / TradingView
         df["ema9"] = df["close"].ewm(span=9, adjust=False).mean()
         df["ema21"] = df["close"].ewm(span=21, adjust=False).mean()
         df["ema26"] = df["close"].ewm(span=26, adjust=False).mean()
@@ -355,8 +356,7 @@ def has_bearish_ema_cross(df):
     return cross_down_21 or cross_down_26
 
 
-def near_ema_support(recent, c_now):
-    # Sprawdzenie czy dołek fali testował EMA 89 lub EMA 200 (lub dolny BB / RSI)
+def near_ema_support(recent):
     near_ema89 = ((recent["low"] <= recent["ema89"] * 1.004) & (recent["low"] >= recent["ema89"] * 0.992)).any()
     near_ema200 = ((recent["low"] <= recent["ema200"] * 1.004) & (recent["low"] >= recent["ema200"] * 0.992)).any()
     near_bb_or_rsi = (recent["low"] <= recent["bb_lower"] * 1.002).any() or (recent["rsi"].min() <= 38.0)
@@ -364,12 +364,17 @@ def near_ema_support(recent, c_now):
 
 
 def try_enter_bottom():
-    global active_positions
+    global active_positions, insufficient_balance_until
+    now_ts = time.time()
+
+    if now_ts < insufficient_balance_until:
+        return
+
     with lock_pos:
         if TARGET_SYMBOL in active_positions:
             return
 
-    if (time.time() - last_exit_timestamp) < COOLDOWN_AFTER_EXIT_SEC:
+    if (now_ts - last_exit_timestamp) < COOLDOWN_AFTER_EXIT_SEC:
         return
 
     ticker = get_pepe_ticker()
@@ -397,7 +402,6 @@ def try_enter_bottom():
     c_prev = df.iloc[-2]
     price = c_now["close"]
 
-    # Zaostrzony filtr anty-górkowy i anty-wykupieniowy
     if price >= c_now["bb_mid"] * 0.998 or c_now["rsi"] >= 44.0:
         return
     if c_now["close"] >= c_now["open"] * 1.006:
@@ -406,7 +410,7 @@ def try_enter_bottom():
     big_surge, _ = had_recent_big_surge(df)
     recent = df.iloc[-4:]
     trough = recent["low"].min()
-    touched_bottom = near_ema_support(recent, c_now)
+    touched_bottom = near_ema_support(recent)
     rebound_pct = (price - trough) / trough if trough > 0 else 0.0
 
     min_rebound = POST_SURGE_REBOUND_MIN if big_surge else BASE_REBOUND_MIN
@@ -443,13 +447,23 @@ def try_enter_bottom():
     sl_cap = price * (1.0 - HARD_STOP_PCT)
     initial_sl = max(sl_from_trough, sl_cap)
 
-    res = session.place_order(
-        category=CATEGORY,
-        symbol=TARGET_SYMBOL,
-        side="Buy",
-        orderType="Market",
-        qty=f"{alloc:.2f}",
-    )
+    try:
+        res = session.place_order(
+            category=CATEGORY,
+            symbol=TARGET_SYMBOL,
+            side="Buy",
+            orderType="Market",
+            qty=f"{alloc:.2f}",
+        )
+    except Exception as e:
+        if "170131" in str(e):
+            insufficient_balance_until = time.time() + INSUFFICIENT_BALANCE_COOLDOWN_SEC
+            logging.warning(
+                f"⚠️ [BRAK ŚRODKÓW 170131] Próba kupna za {alloc:.2f} {QUOTE_COIN} — pauza {INSUFFICIENT_BALANCE_COOLDOWN_SEC}s."
+            )
+            return
+        raise
+
     if res.get("retCode") == 0:
         time.sleep(0.5)
         bal = get_pepe_available_balance()
