@@ -36,6 +36,7 @@ MIN_EXCHANGE_NOTIONAL = 5.2
 MIN_24H_TURNOVER_USD = 30000.0
 USDC_MAX_SPREAD_PCT = 0.0050
 INSUFFICIENT_BALANCE_COOLDOWN_SEC = 60
+BALANCE_LOG_INTERVAL_SEC = 300
 
 # Zaostrzone parametry wejść na dole i wyjść na górce (100% pozycji w grze)
 SURGE_LOOKBACK_CANDLES = 24       # 24 świece 15M = 6h podglądu poprzedniego rajdu
@@ -69,6 +70,7 @@ lock_state = threading.RLock()
 instrument_filters = {}
 last_exit_timestamp = 0.0
 insufficient_balance_until = 0.0
+last_balance_log_ts = 0.0
 
 session = HTTP(
     testnet=TESTNET,
@@ -199,34 +201,53 @@ def get_pepe_ticker():
     return None
 
 
-def get_balances():
+def get_wallet_snapshot():
     try:
         res = session.get_wallet_balance(accountType="UNIFIED")
         if res.get("retCode") == 0 and res.get("result", {}).get("list"):
             ad = res["result"]["list"][0]
-            te = safe_float(ad.get("totalEquity"))
-            fu = 0.0
+            total_eq = safe_float(ad.get("totalEquity"))
+            free_usdc = 0.0
+            free_pepe = 0.0
             for c in ad.get("coin", []):
-                if c.get("coin") == QUOTE_COIN:
+                coin = c.get("coin")
+                if coin == QUOTE_COIN:
                     avail = c.get("availableToWithdraw")
-                    fu = safe_float(avail) if avail else safe_float(c.get("equity"))
-                    break
-            return te, fu
-    except Exception:
-        pass
-    return 0.0, 0.0
+                    free_usdc = safe_float(avail) if avail not in (None, "") else safe_float(c.get("equity"))
+                elif coin == TARGET_BASE_COIN:
+                    free_pepe = max(safe_float(c.get("walletBalance")), safe_float(c.get("availableToWithdraw")))
+            return {
+                "total_equity": total_eq,
+                "free_usdc": free_usdc,
+                "usable_usdc": round(free_usdc * CAPITAL_ALLOCATION_PCT, 2),
+                "free_pepe": free_pepe,
+            }
+    except Exception as e:
+        logging.warning(f"Błąd odczytu salda: {e}")
+    return {"total_equity": 0.0, "free_usdc": 0.0, "usable_usdc": 0.0, "free_pepe": 0.0}
+
+
+def log_balance_if_due(force=False):
+    global last_balance_log_ts
+    now = time.time()
+    if not force and (now - last_balance_log_ts) < BALANCE_LOG_INTERVAL_SEC:
+        return
+    snap = get_wallet_snapshot()
+    last_balance_log_ts = now
+    logging.info(
+        f"💰 [SALDO] Wolne {QUOTE_COIN}: {snap['free_usdc']:.2f} "
+        f"(do wejścia ~{snap['usable_usdc']:.2f}) | {TARGET_BASE_COIN}: {snap['free_pepe']:.0f} | "
+        f"Equity: {snap['total_equity']:.2f} USD"
+    )
+
+
+def get_balances():
+    snap = get_wallet_snapshot()
+    return snap["total_equity"], snap["free_usdc"]
 
 
 def get_pepe_available_balance():
-    try:
-        res = session.get_wallet_balance(accountType="UNIFIED", coin=TARGET_BASE_COIN)
-        if res.get("retCode") == 0 and res.get("result", {}).get("list"):
-            for c in res["result"]["list"][0].get("coin", []):
-                if c.get("coin") == TARGET_BASE_COIN:
-                    return max(safe_float(c.get("walletBalance")), safe_float(c.get("availableToWithdraw")))
-    except Exception:
-        pass
-    return 0.0
+    return get_wallet_snapshot()["free_pepe"]
 
 
 def calculate_rsi(series, period=14):
@@ -285,6 +306,7 @@ def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
         res = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=sell_qty)
         if res.get("retCode") == 0:
             logging.info(f"✅ [SPRZEDAŻ] {sell_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
+            log_balance_if_due(force=True)
             return True
 
     fallback_qty = format_qty_with_step(target_qty * 0.995, step, minq)
@@ -292,6 +314,7 @@ def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
         res2 = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=fallback_qty)
         if res2.get("retCode") == 0:
             logging.info(f"✅ [SPRZEDAŻ FALLBACK] {fallback_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
+            log_balance_if_due(force=True)
             return True
 
     logging.error(f"❌ [BŁĄD SPRZEDAŻY] Nie udało się sprzedać {TARGET_SYMBOL}")
@@ -483,6 +506,7 @@ def try_enter_bottom():
                 }
                 save_json_file(POSITIONS_FILE, lock_pos, active_positions)
             logging.info(f"🎯 [KUPNO 100%: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
+            log_balance_if_due(force=True)
 
 
 def monitoring_worker():
@@ -607,10 +631,12 @@ def bot_loop():
     init_ticker = get_pepe_ticker()
     init_p = safe_float(init_ticker.get("lastPrice"), 0.0) if init_ticker else 0.0
     logging.info(f"Start pętli na {TARGET_SYMBOL} | Cena startowa: {init_p:.8f}")
+    log_balance_if_due(force=True)
 
     threading.Thread(target=monitoring_worker, daemon=True).start()
     while True:
         try:
+            log_balance_if_due(force=False)
             try_enter_bottom()
         except Exception as e:
             logging.error(f"Błąd głównej pętli: {e}")
@@ -628,6 +654,23 @@ def self_ping_loop():
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path.startswith("/balance"):
+            snap = get_wallet_snapshot()
+            with lock_pos:
+                has_pos = TARGET_SYMBOL in active_positions
+            body = (
+                f"Free {QUOTE_COIN}: {snap['free_usdc']:.2f}\n"
+                f"Usable {QUOTE_COIN} ({int(CAPITAL_ALLOCATION_PCT*100)}%): {snap['usable_usdc']:.2f}\n"
+                f"Free {TARGET_BASE_COIN}: {snap['free_pepe']:.0f}\n"
+                f"Total Equity (USD): {snap['total_equity']:.2f}\n"
+                f"Active Position ({TARGET_SYMBOL}): {'YES' if has_pos else 'NO'}\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC EMA & Crossovers Runner")
