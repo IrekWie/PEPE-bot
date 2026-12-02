@@ -302,4 +302,404 @@ def get_market_data(symbol, interval=INTERVAL, limit=220):
         return None
 
 
-def force_exit_pepe_to_usdc(qty_to_sell
+def force_exit_pepe_to_usdc(qty_to_sell=None, reason="Exit"):
+    try:
+        session.cancel_all_orders(category=CATEGORY, symbol=TARGET_SYMBOL)
+    except Exception:
+        pass
+    time.sleep(0.15)
+
+    bal = get_pepe_available_balance()
+    ticker = get_pepe_ticker()
+    curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
+    target_qty = min(bal, qty_to_sell) if qty_to_sell else bal
+    if (target_qty * curr_p) < MIN_EXCHANGE_NOTIONAL:
+        return True
+
+    step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
+    sell_qty = format_qty_with_step(target_qty, step, minq)
+    if sell_qty:
+        res = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=sell_qty)
+        if res.get("retCode") == 0:
+            logging.info(f"✅ [SPRZEDAŻ] {sell_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
+            return True
+
+    fallback_qty = format_qty_with_step(target_qty * 0.995, step, minq)
+    if fallback_qty:
+        res2 = session.place_order(category=CATEGORY, symbol=TARGET_SYMBOL, side="Sell", orderType="Market", qty=fallback_qty)
+        if res2.get("retCode") == 0:
+            logging.info(f"✅ [SPRZEDAŻ FALLBACK] {fallback_qty} {TARGET_BASE_COIN} po ~{curr_p:.8f} | {reason}")
+            return True
+
+    logging.error(f"❌ [BŁĄD SPRZEDAŻY] Nie udało się sprzedać {TARGET_SYMBOL}")
+    return False
+
+
+def get_today_realized_and_unrealized(curr_p):
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with lock_history:
+        realized = trade_history.get("daily", {}).get(today_str, {}).get("realized_usd", 0.0)
+    unrealized = 0.0
+    if curr_p > 0:
+        with lock_pos:
+            pos = active_positions.get(TARGET_SYMBOL)
+            if pos:
+                unrealized = (curr_p - pos["buy_price"]) * safe_float(pos.get("qty", 0.0))
+    return realized, unrealized, realized + unrealized
+
+
+def is_downtrend(df):
+    c = df.iloc[-2]
+    p = df.iloc[-6]
+    bearish_stack = (c["ema9"] < c["ema21"]) and (c["ema21"] < c["ema50"])
+    ema50_falling = c["ema50"] < p["ema50"]
+    ema89_falling = c["ema89"] < p["ema89"]
+    return bearish_stack and (ema50_falling or ema89_falling)
+
+
+def had_recent_big_surge(df):
+    window = df.iloc[-(SURGE_LOOKBACK_CANDLES + 1):-1]
+    if len(window) < 10:
+        return False, 0.0
+    win_low = window["low"].min()
+    win_high = window["high"].max()
+    if win_low <= 0:
+        return False, 0.0
+    surge_pct = (win_high - win_low) / win_low
+    return surge_pct >= SURGE_THRESHOLD_PCT, surge_pct
+
+
+def has_bullish_ema_cross(df):
+    c_now = df.iloc[-1]
+    c_prev = df.iloc[-2]
+    c_prev2 = df.iloc[-3]
+
+    cross_9_21 = (
+        (c_prev["ema9"] <= c_prev["ema21"] and c_now["ema9"] > c_now["ema21"])
+        or (c_prev2["ema9"] <= c_prev2["ema21"] and c_prev["ema9"] > c_prev["ema21"])
+    )
+    cross_9_26 = (
+        (c_prev["ema9"] <= c_prev["ema26"] and c_now["ema9"] > c_now["ema26"])
+        or (c_prev2["ema9"] <= c_prev2["ema26"] and c_prev["ema9"] > c_prev["ema26"])
+    )
+    return cross_9_21 or cross_9_26
+
+
+def has_bearish_ema_cross(df):
+    c_now = df.iloc[-1]
+    c_prev = df.iloc[-2]
+    cross_down_21 = (c_prev["ema9"] >= c_prev["ema21"]) and (c_now["ema9"] < c_now["ema21"])
+    cross_down_26 = (c_prev["ema9"] >= c_prev["ema26"]) and (c_now["ema9"] < c_now["ema26"])
+    return cross_down_21 or cross_down_26
+
+
+def near_ema_support(recent):
+    near_ema89 = ((recent["low"] <= recent["ema89"] * 1.004) & (recent["low"] >= recent["ema89"] * 0.992)).any()
+    near_ema200 = ((recent["low"] <= recent["ema200"] * 1.004) & (recent["low"] >= recent["ema200"] * 0.992)).any()
+    near_bb_or_rsi = (recent["low"] <= recent["bb_lower"] * 1.002).any() or (recent["rsi"].min() <= 38.0)
+    return near_bb_or_rsi or near_ema89 or near_ema200
+
+
+def try_enter_bottom():
+    global active_positions, insufficient_balance_until
+    now_ts = time.time()
+
+    if now_ts < insufficient_balance_until:
+        return
+
+    with lock_pos:
+        if TARGET_SYMBOL in active_positions:
+            return
+
+    if (now_ts - last_exit_timestamp) < COOLDOWN_AFTER_EXIT_SEC:
+        return
+
+    ticker = get_pepe_ticker()
+    if not ticker:
+        return
+
+    curr_p = safe_float(ticker.get("lastPrice"), 0.0)
+    _, _, day_pnl = get_today_realized_and_unrealized(curr_p)
+    if day_pnl <= -MAX_DAILY_LOSS_USD:
+        return
+
+    if safe_float(ticker.get("turnover24h"), 0.0) < MIN_24H_TURNOVER_USD:
+        return
+
+    bid = safe_float(ticker.get("bid1Price"))
+    ask = safe_float(ticker.get("ask1Price"))
+    if bid <= 0 or ask <= 0 or ((ask - bid) / bid) > USDC_MAX_SPREAD_PCT:
+        return
+
+    df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=220)
+    if df is None or len(df) < 205:
+        return
+
+    c_now = df.iloc[-1]
+    c_prev = df.iloc[-2]
+    price = c_now["close"]
+
+    if price >= c_now["bb_mid"] * 0.998 or c_now["rsi"] >= MAX_ENTRY_RSI:
+        return
+    if c_now["close"] >= c_now["open"] * 1.006:
+        return
+
+    big_surge, _ = had_recent_big_surge(df)
+    recent = df.iloc[-4:]
+    trough = recent["low"].min()
+    touched_bottom = near_ema_support(recent)
+    rebound_pct = (price - trough) / trough if trough > 0 else 0.0
+
+    min_rebound = POST_SURGE_REBOUND_MIN if big_surge else BASE_REBOUND_MIN
+    prev_green = c_prev["close"] > c_prev["open"]
+    above_ema9_green = (price > c_now["ema9"]) and (c_now["close"] > c_now["open"])
+    bull_cross = has_bullish_ema_cross(df)
+
+    reversal_ok = (min_rebound <= rebound_pct <= MAX_REBOUND_FOR_ENTRY) and (prev_green or above_ema9_green or bull_cross)
+
+    if not (touched_bottom and reversal_ok):
+        return
+
+    if big_surge:
+        prior_swing_high = df["high"].iloc[-16:-2].max()
+        pullback_from_high = (prior_swing_high - trough) / prior_swing_high if prior_swing_high > 0 else 0.0
+        if pullback_from_high < POST_SURGE_DIP_PCT:
+            return
+        tag = "EMA_CROSS_POST_SURGE" if bull_cross else "STRICT_POST_SURGE_ENTRY"
+    elif is_downtrend(df):
+        prev_trough = df["low"].iloc[-12:-4].min()
+        higher_low_or_reclaim = (trough >= prev_trough * 1.000) or above_ema9_green or bull_cross
+        if not higher_low_or_reclaim:
+            return
+        tag = "EMA_CROSS_DOWNTREND" if bull_cross else "STRICT_DOWNTREND_EMA_ENTRY"
+    else:
+        tag = "EMA_CROSS_BOTTOM" if bull_cross else "STRICT_EMA_BOTTOM_ENTRY"
+
+    _, free_usdc = get_balances()
+    alloc = round(free_usdc * CAPITAL_ALLOCATION_PCT, 2)
+    if alloc < MIN_EXCHANGE_NOTIONAL:
+        return
+
+    sl_from_trough = trough * 0.996
+    sl_cap = price * (1.0 - HARD_STOP_PCT)
+    initial_sl = max(sl_from_trough, sl_cap)
+
+    try:
+        res = session.place_order(
+            category=CATEGORY,
+            symbol=TARGET_SYMBOL,
+            side="Buy",
+            orderType="Market",
+            qty=f"{alloc:.2f}",
+        )
+    except Exception as e:
+        if "170131" in str(e):
+            insufficient_balance_until = time.time() + INSUFFICIENT_BALANCE_COOLDOWN_SEC
+            logging.warning(
+                f"⚠️ [BRAK ŚRODKÓW 170131] Próba kupna za {alloc:.2f} {QUOTE_COIN} — pauza {INSUFFICIENT_BALANCE_COOLDOWN_SEC}s."
+            )
+            return
+        raise
+
+    if res.get("retCode") == 0:
+        time.sleep(0.5)
+        bal = get_pepe_available_balance()
+        step, minq = get_symbol_lot_filter(TARGET_SYMBOL)
+        q_str = format_qty_with_step(bal if bal > 0 else (alloc / price), step, minq)
+        if q_str:
+            with lock_pos:
+                active_positions[TARGET_SYMBOL] = {
+                    "strategy": tag,
+                    "buy_price": price,
+                    "peak_price": price,
+                    "qty": q_str,
+                    "sl": initial_sl,
+                    "be_set": False,
+                    "post_surge": big_surge,
+                    "entry_time": time.time(),
+                }
+                save_json_file(POSITIONS_FILE, lock_pos, active_positions)
+            logging.info(f"🎯 [KUPNO 100%: {tag}] {alloc:.2f} {QUOTE_COIN} po {price:.8f} | SL: {initial_sl:.8f}")
+
+
+def monitoring_worker():
+    global active_positions, portfolio_state
+    last_df_ts = 0.0
+    cached_top_resistance = False
+    cached_bear_cross_exit = False
+
+    while True:
+        try:
+            with lock_pos:
+                pos = active_positions.get(TARGET_SYMBOL)
+
+            ticker = get_pepe_ticker()
+            curr_p = safe_float(ticker.get("lastPrice"), 0.0) if ticker else 0.0
+            total_eq, _ = get_balances()
+
+            if total_eq > 0:
+                peak_eq = safe_float(portfolio_state.get("peak_total_equity"), 0.0)
+                if total_eq > peak_eq:
+                    peak_eq = total_eq
+                    portfolio_state["peak_total_equity"] = peak_eq
+                    save_json_file(PORTFOLIO_STATE_FILE, lock_state, portfolio_state)
+
+                if pos and peak_eq > 0 and total_eq <= (peak_eq - EQUITY_DROP_LIMIT_USD):
+                    qty_f = get_pepe_available_balance()
+                    if force_exit_pepe_to_usdc(None, "Master Equity Drop (-10 USD)"):
+                        record_closed_trade(TARGET_SYMBOL, pos.get("strategy"), pos["buy_price"], curr_p, qty_f, "Master Equity Drop", True)
+                        with lock_pos:
+                            active_positions.pop(TARGET_SYMBOL, None)
+                            save_json_file(POSITIONS_FILE, lock_pos, active_positions)
+                    portfolio_state["peak_total_equity"] = total_eq
+                    save_json_file(PORTFOLIO_STATE_FILE, lock_state, portfolio_state)
+                    time.sleep(2.0)
+                    continue
+
+            _, _, day_pnl = get_today_realized_and_unrealized(curr_p)
+            if pos and day_pnl <= -MAX_DAILY_LOSS_USD:
+                qty_f = get_pepe_available_balance()
+                if force_exit_pepe_to_usdc(None, "Daily Loss Limit (-20 USD)"):
+                    record_closed_trade(TARGET_SYMBOL, pos.get("strategy"), pos["buy_price"], curr_p, qty_f, "Daily Loss Limit", True)
+                    with lock_pos:
+                        active_positions.pop(TARGET_SYMBOL, None)
+                        save_json_file(POSITIONS_FILE, lock_pos, active_positions)
+                time.sleep(2.0)
+                continue
+
+            if not pos or curr_p <= 0:
+                time.sleep(2.0)
+                continue
+
+            bp = safe_float(pos["buy_price"])
+            qty_f = safe_float(pos.get("qty"), 0.0)
+            gain_pct = (curr_p - bp) / bp if bp > 0 else 0.0
+            post_surge = bool(pos.get("post_surge", False))
+
+            peak_p = max(safe_float(pos.get("peak_price"), bp), curr_p)
+            pos["peak_price"] = peak_p
+
+            current_sl = safe_float(pos.get("sl"), bp * (1.0 - HARD_STOP_PCT))
+
+            if gain_pct >= BE_TRIGGER_GAIN_PCT and not pos.get("be_set", False):
+                current_sl = max(current_sl, bp * 1.0035)
+                pos["be_set"] = True
+                logging.info(f"🛡️ [BREAK-EVEN] SL podniesiony na {current_sl:.8f} (+0.35%) | 100% pozycji nadal w grze.")
+
+            if gain_pct >= 0.040:
+                current_sl = max(current_sl, peak_p * (1.0 - 0.0055))
+            elif gain_pct >= 0.025:
+                current_sl = max(current_sl, peak_p * (1.0 - 0.0090))
+
+            pos["sl"] = current_sl
+
+            if (time.time() - last_df_ts) >= 5.0:
+                last_df_ts = time.time()
+                df = get_market_data(TARGET_SYMBOL, interval=INTERVAL, limit=220)
+                if df is not None and len(df) >= 205:
+                    c = df.iloc[-1]
+                    hit_bb_top = curr_p >= c["bb_upper"] * 0.998
+                    hit_ema_top = (
+                        (curr_p >= c["ema50"] * 0.997)
+                        or (curr_p >= c["ema89"] * 0.997)
+                        or (curr_p >= c["ema200"] * 0.997)
+                    )
+                    rsi_limit = 61.0 if post_surge else 63.0
+                    overbought_top = c["rsi"] >= rsi_limit
+                    cached_top_resistance = (
+                        (gain_pct >= TOP_RESISTANCE_GAIN_PCT)
+                        and (hit_bb_top or (hit_ema_top and overbought_top))
+                    )
+                    cached_bear_cross_exit = (
+                        (gain_pct >= BEARISH_CROSS_MIN_GAIN)
+                        and has_bearish_ema_cross(df)
+                        and (curr_p < c["ema21"] or curr_p < c["ema26"])
+                    )
+                else:
+                    cached_top_resistance = False
+                    cached_bear_cross_exit = False
+
+            exit_reason = ""
+            if cached_top_resistance:
+                exit_reason = f"TOP_EXIT 100% (Górka/EMA/BB/RSI | Zysk: {gain_pct*100:+.2f}%)"
+            elif cached_bear_cross_exit:
+                exit_reason = f"BEAR_CROSS_EXIT 100% (Przecięcie EMA w dół | Zysk: {gain_pct*100:+.2f}%)"
+            elif curr_p <= current_sl:
+                exit_reason = f"SL_OR_TRAIL_EXIT 100% (Wynik: {gain_pct*100:+.2f}%)"
+
+            if exit_reason:
+                if force_exit_pepe_to_usdc(None, exit_reason):
+                    record_closed_trade(TARGET_SYMBOL, pos.get("strategy"), bp, curr_p, qty_f, exit_reason, set_cooldown=True)
+                    with lock_pos:
+                        active_positions.pop(TARGET_SYMBOL, None)
+                        save_json_file(POSITIONS_FILE, lock_pos, active_positions)
+
+        except Exception as e:
+            logging.error(f"Błąd monitoringu: {e}")
+        time.sleep(1.0)
+
+
+def bot_loop():
+    log_5m_status(force=True)
+    threading.Thread(target=monitoring_worker, daemon=True).start()
+    while True:
+        try:
+            log_5m_status(force=False)
+            try_enter_bottom()
+        except Exception as e:
+            logging.error(f"Błąd głównej pętli: {e}")
+        time.sleep(5)
+
+
+def self_ping_loop():
+    while True:
+        time.sleep(300)
+        try:
+            requests.get(APP_URL, timeout=10)
+        except Exception:
+            pass
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/balance"):
+            snap = get_wallet_snapshot()
+            with lock_pos:
+                has_pos = TARGET_SYMBOL in active_positions
+            body = (
+                f"Free {QUOTE_COIN}: {snap['free_usdc']:.2f}\n"
+                f"Usable {QUOTE_COIN} ({int(CAPITAL_ALLOCATION_PCT*100)}%): {snap['usable_usdc']:.2f}\n"
+                f"Free {TARGET_BASE_COIN}: {snap['free_pepe']:.0f}\n"
+                f"Total Equity (USD): {snap['total_equity']:.2f}\n"
+                f"Active Position ({TARGET_SYMBOL}): {'YES' if has_pos else 'NO'}\n"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bybit Spot Bot Active - PEPE/USDC EMA & Crossovers Runner")
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    threading.Thread(target=run_health_server, daemon=True).start()
+    threading.Thread(target=bot_loop, daemon=True).start()
+    threading.Thread(target=self_ping_loop, daemon=True).start()
+    while True:
+        time.sleep(60)
